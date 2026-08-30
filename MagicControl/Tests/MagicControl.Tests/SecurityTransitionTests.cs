@@ -67,11 +67,14 @@ public sealed class SecurityTransitionTests
 
         try
         {
+            using var authority = ECDsa.Create(ECCurve.NamedCurves.nistP256);
             var store = new FileMagicControlSecurityLatchStore(options);
             var runtime = new MagicControlRuntimeSecurityState(store);
             var secured = CreateManifest(
                 options.GroupId,
-                MagicControlGroupSecurityMode.Secured);
+                MagicControlGroupSecurityMode.Secured,
+                revision: 1,
+                authority: authority);
 
             await runtime.ApplyValidatedManifestAsync(secured);
             Assert.True(runtime.RequiresAuthorization);
@@ -94,18 +97,33 @@ public sealed class SecurityTransitionTests
             await handler.HandleAsync(denied);
             Assert.False(denied.HasSucceeded);
 
-            var open = CreateManifest(
+            var corruptOpen = CreateManifest(
                 options.GroupId,
-                MagicControlGroupSecurityMode.Open);
-            await restarted.ApplyValidatedManifestAsync(open);
+                MagicControlGroupSecurityMode.Open,
+                revision: 2,
+                authority: authority);
+            await Assert.ThrowsAsync<InvalidDataException>(async () =>
+                await restarted.ApplyValidatedManifestAsync(corruptOpen));
 
-            Assert.False(restarted.RequiresAuthorization);
-            Assert.False(File.Exists(latchPath));
+            // Corrupt authoritative acceptance state requires an explicit local recovery/reset;
+            // a signed candidate alone cannot guess the missing revision frontier.
+            await store.ClearAsync();
+            var recovered = new MagicControlRuntimeSecurityState(store);
+            await recovered.ApplyValidatedManifestAsync(corruptOpen);
+
+            Assert.False(recovered.RequiresAuthorization);
+            Assert.True(File.Exists(latchPath));
+            Assert.Equal(
+                MagicControlAcceptedSecurityPosture.Open,
+                Assert.IsType<MagicControlSecurityAcceptanceState>(store.Read().State).Posture);
 
             var opened = CreateContext(
                 new MagicControlAccessRequirement(null),
                 new ClaimsPrincipal(new ClaimsIdentity()));
-            await handler.HandleAsync(opened);
+            var recoveredHandler = new MagicControlAccessHandler(
+                new MagicControlManifestCache(),
+                recovered);
+            await recoveredHandler.HandleAsync(opened);
             Assert.True(opened.HasSucceeded);
         }
         finally
@@ -114,6 +132,289 @@ public sealed class SecurityTransitionTests
             {
                 Directory.Delete(statePath, recursive: true);
             }
+        }
+    }
+
+    [Fact]
+    public async Task AcceptanceFrontier_RejectsStaleCollidingAndUnauditedOpenPolicies()
+    {
+        var (options, statePath) = CreateFileOptions();
+        using var authority = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var epoch = Guid.NewGuid();
+        var issued = DateTimeOffset.UtcNow;
+
+        try
+        {
+            var store = new FileMagicControlSecurityLatchStore(options);
+            var runtime = new MagicControlRuntimeSecurityState(store);
+            var secured = CreateManifest(
+                options.GroupId,
+                MagicControlGroupSecurityMode.Secured,
+                revision: 5,
+                epoch: epoch,
+                issuedUtc: issued,
+                authority: authority);
+            await runtime.ApplyValidatedManifestAsync(secured);
+
+            var staleOpen = CreateManifest(
+                options.GroupId,
+                MagicControlGroupSecurityMode.Open,
+                revision: 4,
+                epoch: Guid.NewGuid(),
+                issuedUtc: issued,
+                authority: authority);
+            var stalePersistCalled = false;
+            await Assert.ThrowsAsync<InvalidDataException>(async () =>
+                await runtime.ApplyValidatedManifestAsync(
+                    staleOpen,
+                    _ =>
+                    {
+                        stalePersistCalled = true;
+                        return ValueTask.CompletedTask;
+                    },
+                    offline: false,
+                    issued,
+                    CancellationToken.None));
+            Assert.False(stalePersistCalled);
+
+            var collidingOpen = CreateManifest(
+                options.GroupId,
+                MagicControlGroupSecurityMode.Open,
+                revision: 5,
+                epoch: Guid.NewGuid(),
+                issuedUtc: issued,
+                authority: authority);
+            await Assert.ThrowsAsync<InvalidDataException>(async () =>
+                await runtime.ApplyValidatedManifestAsync(collidingOpen));
+
+            var sameEpochOpen = CreateManifest(
+                options.GroupId,
+                MagicControlGroupSecurityMode.Open,
+                revision: 6,
+                epoch: epoch,
+                issuedUtc: issued.AddSeconds(1),
+                authority: authority);
+            await Assert.ThrowsAsync<InvalidDataException>(async () =>
+                await runtime.ApplyValidatedManifestAsync(sameEpochOpen));
+
+            Assert.True(runtime.RequiresAuthorization);
+
+            var explicitOpen = CreateManifest(
+                options.GroupId,
+                MagicControlGroupSecurityMode.Open,
+                revision: 6,
+                epoch: Guid.NewGuid(),
+                issuedUtc: issued.AddSeconds(1),
+                authority: authority);
+            await runtime.ApplyValidatedManifestAsync(explicitOpen);
+
+            Assert.False(runtime.RequiresAuthorization);
+            var accepted = Assert.IsType<MagicControlSecurityAcceptanceState>(store.Read().State);
+            Assert.Equal(6, accepted.HighestRevision);
+            Assert.Equal(MagicControlAcceptedSecurityPosture.Open, accepted.Posture);
+        }
+        finally
+        {
+            Directory.Delete(statePath, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task LegacySecuredMarker_RequiresNewerAuthorityRevisionBeforeMigration()
+    {
+        var (options, statePath) = CreateFileOptions();
+        using var authority = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var epoch = Guid.NewGuid();
+        var acceptedAt = DateTimeOffset.UtcNow;
+        var secured = CreateManifest(
+            options.GroupId,
+            MagicControlGroupSecurityMode.Secured,
+            revision: 7,
+            epoch: epoch,
+            issuedUtc: acceptedAt,
+            authority: authority);
+
+        try
+        {
+            Directory.CreateDirectory(statePath);
+            var path = Path.Combine(statePath, options.SecurityLatchFileName);
+            await File.WriteAllTextAsync(
+                path,
+                string.Join(
+                    '\n',
+                    "MAGICCONTROL-SECURED-POLICY-V1",
+                    options.GroupId.ToString("D"),
+                    secured.AuthorityKeyId,
+                    epoch.ToString("D"),
+                    "7",
+                    acceptedAt.ToString("O", CultureInfo.InvariantCulture),
+                    string.Empty));
+
+            var store = new FileMagicControlSecurityLatchStore(options);
+            var legacy = Assert.IsType<MagicControlSecurityAcceptanceState>(store.Read().State);
+            Assert.Equal(1, legacy.SchemaVersion);
+            Assert.Equal(MagicControlAcceptedSecurityPosture.Secured, legacy.Posture);
+
+            var runtime = new MagicControlRuntimeSecurityState(store);
+            await Assert.ThrowsAsync<InvalidDataException>(async () =>
+                await runtime.ApplyValidatedManifestAsync(secured));
+            Assert.True(runtime.RequiresAuthorization);
+
+            var open = CreateManifest(
+                options.GroupId,
+                MagicControlGroupSecurityMode.Open,
+                revision: 8,
+                epoch: Guid.NewGuid(),
+                issuedUtc: acceptedAt.AddSeconds(1),
+                authority: authority);
+            await runtime.ApplyValidatedManifestAsync(open);
+
+            var migrated = Assert.IsType<MagicControlSecurityAcceptanceState>(store.Read().State);
+            Assert.Equal(2, migrated.SchemaVersion);
+            Assert.Equal(8, migrated.HighestRevision);
+            Assert.Equal(MagicControlAcceptedSecurityPosture.Open, migrated.Posture);
+            Assert.False(runtime.RequiresAuthorization);
+        }
+        finally
+        {
+            Directory.Delete(statePath, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task AcceptanceFrontier_RejectsAuthorityChangeWithoutExplicitTrustReset()
+    {
+        var (options, statePath) = CreateFileOptions();
+        using var firstAuthority = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var secondAuthority = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+
+        try
+        {
+            var runtime = new MagicControlRuntimeSecurityState(
+                new FileMagicControlSecurityLatchStore(options));
+            await runtime.ApplyValidatedManifestAsync(CreateManifest(
+                options.GroupId,
+                MagicControlGroupSecurityMode.Secured,
+                revision: 1,
+                authority: firstAuthority));
+
+            var replacement = CreateManifest(
+                options.GroupId,
+                MagicControlGroupSecurityMode.Open,
+                revision: 2,
+                authority: secondAuthority);
+            await Assert.ThrowsAsync<InvalidDataException>(async () =>
+                await runtime.ApplyValidatedManifestAsync(replacement));
+
+            Assert.True(runtime.RequiresAuthorization);
+        }
+        finally
+        {
+            Directory.Delete(statePath, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task OfflineClockRollback_RemainsSecuredUntilNewAuthorityStateArrives()
+    {
+        var (options, statePath) = CreateFileOptions();
+        using var authority = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var acceptedAt = DateTimeOffset.UtcNow;
+
+        try
+        {
+            var store = new FileMagicControlSecurityLatchStore(options);
+            var runtime = new MagicControlRuntimeSecurityState(store);
+            var secured = CreateManifest(
+                options.GroupId,
+                MagicControlGroupSecurityMode.Secured,
+                revision: 8,
+                issuedUtc: acceptedAt,
+                authority: authority);
+            await runtime.ApplyValidatedManifestAsync(
+                secured,
+                static _ => ValueTask.CompletedTask,
+                offline: false,
+                acceptedAt,
+                CancellationToken.None);
+
+            var restarted = new MagicControlRuntimeSecurityState(store);
+            await Assert.ThrowsAsync<InvalidDataException>(async () =>
+                await restarted.ApplyValidatedManifestAsync(
+                    secured,
+                    static _ => ValueTask.CompletedTask,
+                    offline: true,
+                    acceptedAt.AddHours(-1),
+                    CancellationToken.None));
+            Assert.True(restarted.RequiresAuthorization);
+
+            var freshOpen = CreateManifest(
+                options.GroupId,
+                MagicControlGroupSecurityMode.Open,
+                revision: 9,
+                epoch: Guid.NewGuid(),
+                issuedUtc: acceptedAt.AddMinutes(1),
+                authority: authority);
+            await restarted.ApplyValidatedManifestAsync(
+                freshOpen,
+                static _ => ValueTask.CompletedTask,
+                offline: false,
+                acceptedAt.AddHours(-1),
+                CancellationToken.None);
+
+            Assert.False(restarted.RequiresAuthorization);
+        }
+        finally
+        {
+            Directory.Delete(statePath, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task TransitionOrdering_PreservesSecuredStateAcrossPersistenceFailures()
+    {
+        var (options, statePath) = CreateFileOptions();
+        using var authority = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+
+        try
+        {
+            var store = new FileMagicControlSecurityLatchStore(options);
+            var runtime = new MagicControlRuntimeSecurityState(store);
+            var secured = CreateManifest(
+                options.GroupId,
+                MagicControlGroupSecurityMode.Secured,
+                revision: 1,
+                authority: authority);
+            await Assert.ThrowsAsync<IOException>(async () =>
+                await runtime.ApplyValidatedManifestAsync(
+                    secured,
+                    static _ => throw new IOException("manifest persistence failed"),
+                    offline: false,
+                    DateTimeOffset.UtcNow,
+                    CancellationToken.None));
+
+            Assert.True(new MagicControlRuntimeSecurityState(store).RequiresAuthorization);
+
+            var open = CreateManifest(
+                options.GroupId,
+                MagicControlGroupSecurityMode.Open,
+                revision: 2,
+                epoch: Guid.NewGuid(),
+                authority: authority);
+            await Assert.ThrowsAsync<IOException>(async () =>
+                await runtime.ApplyValidatedManifestAsync(
+                    open,
+                    static _ => throw new IOException("manifest persistence failed"),
+                    offline: false,
+                    DateTimeOffset.UtcNow,
+                    CancellationToken.None));
+
+            Assert.True(runtime.RequiresAuthorization);
+            Assert.True(new MagicControlRuntimeSecurityState(store).RequiresAuthorization);
+        }
+        finally
+        {
+            Directory.Delete(statePath, recursive: true);
         }
     }
 
@@ -149,22 +450,49 @@ public sealed class SecurityTransitionTests
 
     private static SignedMagicControlGroupManifest CreateManifest(
         Guid groupId,
-        MagicControlGroupSecurityMode mode)
+        MagicControlGroupSecurityMode mode,
+        long revision = 1,
+        Guid? epoch = null,
+        DateTimeOffset? issuedUtc = null,
+        ECDsa? authority = null)
     {
-        var now = DateTimeOffset.UtcNow;
+        var now = issuedUtc ?? DateTimeOffset.UtcNow;
         var manifest = new MagicControlGroupManifest(
             groupId,
             "Home",
             mode,
-            Guid.NewGuid(),
-            1,
+            epoch ?? Guid.NewGuid(),
+            revision,
             now,
             MagicControlOfflineTrustPolicy.Infinite,
             [],
             [],
             MagicControlSettingsSnapshot.Empty(now));
-        using var authority = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        return MagicControlManifestCryptography.Sign(manifest, authority);
+        if (authority is not null)
+        {
+            return MagicControlManifestCryptography.Sign(manifest, authority);
+        }
+
+        using var generatedAuthority = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        return MagicControlManifestCryptography.Sign(manifest, generatedAuthority);
+    }
+
+    private static (MagicControlClientOptions Options, string StatePath) CreateFileOptions()
+    {
+        var statePath = Path.Combine(
+            Path.GetTempPath(),
+            "magic-control-security-frontier",
+            Guid.NewGuid().ToString("N"));
+        var options = new MagicControlClientOptions
+        {
+            GroupId = Guid.NewGuid(),
+            ApplicationName = "Orders",
+            StatePath = statePath,
+            EnableAutomaticDiscovery = false,
+            EnableDirectPeerDiscovery = false
+        };
+        options.Validate();
+        return (options, statePath);
     }
 
     private static SignedMagicControlPeerAdvertisement CreateSignedAdvertisement(

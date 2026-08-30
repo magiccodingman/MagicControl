@@ -34,9 +34,9 @@ public sealed class MagicControlClientOptions
     public string PeerDirectoryFileName { get; set; } = "peer-directory.protected";
 
     /// <summary>
-    /// Presence of this non-secret, permission-restricted marker means this application has
-    /// accepted a signed Secured policy and must not fall back to open behavior merely because
-    /// authority state is temporarily unavailable or unreadable.
+    /// Non-secret, permission-restricted acceptance-state file. It records the accepted
+    /// authority, epoch, revision frontier, posture, manifest identity, and time frontier.
+    /// Legacy secured markers are read conservatively and corrupt state remains fail-closed.
     /// </summary>
     public string SecurityLatchFileName { get; set; } = "secured-policy.lock";
 

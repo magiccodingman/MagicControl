@@ -225,20 +225,12 @@ public sealed class MagicControlClientSyncTransport :
                     validation.Error ?? "MagicControl returned an invalid signed manifest.");
             }
 
-            if (manifest.Manifest.SecurityMode == MagicControlGroupSecurityMode.Secured)
-            {
-                // Securing is close-first: lock memory and persist the latch before the new
-                // authority state is exposed to request-time consumers.
-                await _securityState.ApplyValidatedManifestAsync(manifest, cancellationToken);
-                await _manifestStore.SaveAsync(stored, cancellationToken);
-            }
-            else
-            {
-                // Opening is persist-first: durably save the validated signed Open manifest
-                // before removing the latch. A crash can therefore only leave us more secure.
-                await _manifestStore.SaveAsync(stored, cancellationToken);
-                await _securityState.ApplyValidatedManifestAsync(manifest, cancellationToken);
-            }
+            await _securityState.ApplyValidatedManifestAsync(
+                manifest,
+                token => _manifestStore.SaveAsync(stored, token),
+                offline: false,
+                DateTimeOffset.UtcNow,
+                cancellationToken);
 
             _manifestCache.Set(new MagicControlManifestState(
                 manifest,
@@ -320,7 +312,25 @@ public sealed class MagicControlClientSyncTransport :
                 cancellationToken);
             if (validation.IsValid)
             {
-                await _securityState.ApplyValidatedManifestAsync(stored.Envelope, cancellationToken);
+                try
+                {
+                    await _securityState.ApplyValidatedManifestAsync(
+                        stored.Envelope,
+                        static _ => ValueTask.CompletedTask,
+                        offline: true,
+                        DateTimeOffset.UtcNow,
+                        cancellationToken);
+                }
+                catch (InvalidDataException exception)
+                {
+                    _status.RecordEnrollment(
+                        MagicControlEnrollmentState.LocalOnly,
+                        $"{reason} Cached authority state was rejected: {exception.Message}");
+                    return new MagicSettingsSyncResponse(
+                        MagicControlPlaneState.Disconnected,
+                        MagicRemoteSnapshot.Empty,
+                        reason);
+                }
                 _manifestCache.Set(new MagicControlManifestState(
                     stored.Envelope,
                     stored.LastAuthorityContactUtc,

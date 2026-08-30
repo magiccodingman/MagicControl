@@ -178,8 +178,24 @@ public sealed class MagicControlClientHostedService(
             return false;
         }
 
-        // The manifest is already durable at this point. Applying Open may safely clear the latch.
-        await securityState.ApplyValidatedManifestAsync(stored.Envelope, cancellationToken);
+        // The manifest is already durable. Recovery still revalidates it against the persisted
+        // authority/revision/time frontier before request-time state changes.
+        try
+        {
+            await securityState.ApplyValidatedManifestAsync(
+                stored.Envelope,
+                static _ => ValueTask.CompletedTask,
+                offline: true,
+                DateTimeOffset.UtcNow,
+                cancellationToken);
+        }
+        catch (InvalidDataException exception)
+        {
+            logger.LogWarning(
+                "The cached MagicControl manifest was behind the security acceptance frontier: {Reason}",
+                exception.Message);
+            return false;
+        }
         cache.Set(new MagicControlManifestState(
             stored.Envelope,
             stored.LastAuthorityContactUtc,
@@ -249,16 +265,12 @@ public sealed class MagicControlClientHostedService(
                         validation.Error ?? "The Mesh API returned an invalid group manifest.");
                 }
 
-                if (envelope.Manifest.SecurityMode == MagicControlGroupSecurityMode.Secured)
-                {
-                    await securityState.ApplyValidatedManifestAsync(envelope, cancellationToken);
-                    await store.SaveAsync(stored, cancellationToken);
-                }
-                else
-                {
-                    await store.SaveAsync(stored, cancellationToken);
-                    await securityState.ApplyValidatedManifestAsync(envelope, cancellationToken);
-                }
+                await securityState.ApplyValidatedManifestAsync(
+                    envelope,
+                    token => store.SaveAsync(stored, token),
+                    offline: false,
+                    now,
+                    cancellationToken);
 
                 cache.Set(new MagicControlManifestState(envelope, now, LoadedFromDisk: false));
                 status.RecordSuccess(endpoint, now);

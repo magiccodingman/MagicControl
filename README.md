@@ -37,7 +37,7 @@ if (magicControl.ShouldExit)
 
 A Mesh URL is optional. Before an application has accepted a signed Secured policy, MagicControl-protected endpoints remain open and direct LAN peers are available as identity-verified routes. Approval can switch the running application to secured behavior without a restart.
 
-Once secured, the client writes a non-secret sticky security marker. Outages, missing manifests, expired leases, restarts, or corrupt ordinary cache files cannot reopen the application or restore identity-only routing. Only a successfully validated authority manifest explicitly publishing `Open` may clear that latch.
+Once policy is accepted, the client writes one non-secret acceptance-state record containing the authority, security epoch, highest revision, posture, manifest identity, and persisted time frontier. Outages, stale replay, missing manifests, expired leases, restarts, clock rollback, or corrupt ordinary cache files cannot reopen a secured application or restore identity-only routing. Secured-to-Open requires a newer signed `Open` manifest from the same authority with a new security epoch; a different authority or corrupt acceptance record requires explicit trust recovery.
 
 Applications can protect ASP.NET Core endpoints with `[RequireMagicControlMember]` or `[RequireMagicControlCapability("capability.name")]`. `IMagicControlAuthorizationService` is available for manual authorization, and `IMagicControlServiceResolver` combines signed directory entries with directly discovered application peers.
 
