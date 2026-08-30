@@ -371,6 +371,90 @@ public sealed class SecurityTransitionTests
     }
 
     [Fact]
+    public async Task FiniteOpenPolicy_ClosesOnExpiryAndRequiresFreshAuthorityAfterRestart()
+    {
+        var (options, statePath) = CreateFileOptions();
+        using var authority = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var issued = DateTimeOffset.UtcNow;
+        var clock = new ManualTimeProvider(issued);
+
+        try
+        {
+            var store = new FileMagicControlSecurityLatchStore(options);
+            var runtime = new MagicControlRuntimeSecurityState(store, clock);
+            var secured = CreateManifest(
+                options.GroupId,
+                MagicControlGroupSecurityMode.Secured,
+                revision: 1,
+                issuedUtc: issued,
+                authority: authority);
+            await runtime.ApplyValidatedManifestAsync(
+                secured,
+                static _ => ValueTask.CompletedTask,
+                offline: false,
+                issued,
+                CancellationToken.None);
+
+            var finiteOpen = CreateManifest(
+                options.GroupId,
+                MagicControlGroupSecurityMode.Open,
+                revision: 2,
+                epoch: Guid.NewGuid(),
+                issuedUtc: issued,
+                authority: authority,
+                offlineTrust: MagicControlOfflineTrustPolicy.For(TimeSpan.FromMinutes(5)));
+            await runtime.ApplyValidatedManifestAsync(
+                finiteOpen,
+                static _ => ValueTask.CompletedTask,
+                offline: false,
+                issued,
+                CancellationToken.None);
+            Assert.False(runtime.RequiresAuthorization);
+
+            clock.SetUtcNow(issued.AddMinutes(6));
+            Assert.True(runtime.RequiresAuthorization);
+
+            clock.SetUtcNow(issued.AddMinutes(1));
+            var restarted = new MagicControlRuntimeSecurityState(store, clock);
+            Assert.True(restarted.RequiresAuthorization);
+            await Assert.ThrowsAsync<InvalidDataException>(async () =>
+                await restarted.ApplyValidatedManifestAsync(
+                    finiteOpen,
+                    static _ => ValueTask.CompletedTask,
+                    offline: true,
+                    issued.AddMinutes(1),
+                    CancellationToken.None));
+            await Assert.ThrowsAsync<InvalidDataException>(async () =>
+                await restarted.ApplyValidatedManifestAsync(
+                    finiteOpen,
+                    static _ => ValueTask.CompletedTask,
+                    offline: false,
+                    issued.AddMinutes(1),
+                    CancellationToken.None));
+
+            var newerFiniteOpen = CreateManifest(
+                options.GroupId,
+                MagicControlGroupSecurityMode.Open,
+                revision: 3,
+                epoch: finiteOpen.Manifest.SecurityEpoch,
+                issuedUtc: issued.AddMinutes(1),
+                authority: authority,
+                offlineTrust: MagicControlOfflineTrustPolicy.For(TimeSpan.FromMinutes(5)));
+            await restarted.ApplyValidatedManifestAsync(
+                newerFiniteOpen,
+                static _ => ValueTask.CompletedTask,
+                offline: false,
+                issued.AddMinutes(1),
+                CancellationToken.None);
+            Assert.False(restarted.RequiresAuthorization);
+        }
+        finally
+        {
+            Directory.Delete(statePath, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task TransitionOrdering_PreservesSecuredStateAcrossPersistenceFailures()
     {
         var (options, statePath) = CreateFileOptions();
@@ -454,7 +538,8 @@ public sealed class SecurityTransitionTests
         long revision = 1,
         Guid? epoch = null,
         DateTimeOffset? issuedUtc = null,
-        ECDsa? authority = null)
+        ECDsa? authority = null,
+        MagicControlOfflineTrustPolicy? offlineTrust = null)
     {
         var now = issuedUtc ?? DateTimeOffset.UtcNow;
         var manifest = new MagicControlGroupManifest(
@@ -464,7 +549,7 @@ public sealed class SecurityTransitionTests
             epoch ?? Guid.NewGuid(),
             revision,
             now,
-            MagicControlOfflineTrustPolicy.Infinite,
+            offlineTrust ?? MagicControlOfflineTrustPolicy.Infinite,
             [],
             [],
             MagicControlSettingsSnapshot.Empty(now));
@@ -493,6 +578,15 @@ public sealed class SecurityTransitionTests
         };
         options.Validate();
         return (options, statePath);
+    }
+
+    private sealed class ManualTimeProvider(DateTimeOffset utcNow) : TimeProvider
+    {
+        private DateTimeOffset _utcNow = utcNow;
+
+        public override DateTimeOffset GetUtcNow() => _utcNow;
+
+        public void SetUtcNow(DateTimeOffset value) => _utcNow = value;
     }
 
     private static SignedMagicControlPeerAdvertisement CreateSignedAdvertisement(

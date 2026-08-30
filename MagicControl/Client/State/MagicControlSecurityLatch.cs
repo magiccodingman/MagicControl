@@ -35,7 +35,9 @@ public sealed record MagicControlSecurityAcceptanceState(
     MagicControlAcceptedSecurityPosture Posture,
     string ManifestSha256,
     DateTimeOffset HighestAuthorityTimeUtc,
-    DateTimeOffset HighestObservedLocalTimeUtc);
+    DateTimeOffset HighestObservedLocalTimeUtc,
+    DateTimeOffset? OfflineValidUntilUtc,
+    bool OpenRequiresFreshAuthorityAfterRestart);
 
 public enum MagicControlSecurityAcceptanceReadStatus
 {
@@ -240,7 +242,12 @@ public sealed class FileMagicControlSecurityLatchStore :
             Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
                 MagicControlManifestCryptography.Serialize(manifest.Manifest))),
             manifest.Manifest.IssuedUtc,
-            Max(observedUtc, highestObservedLocalTimeUtc ?? observedUtc));
+            Max(observedUtc, highestObservedLocalTimeUtc ?? observedUtc),
+            manifest.Manifest.OfflineTrust.MaximumOfflineSeconds is { } seconds
+                ? manifest.Manifest.IssuedUtc.AddSeconds(seconds)
+                : null,
+            posture == MagicControlAcceptedSecurityPosture.Open
+            && !manifest.Manifest.OfflineTrust.IsInfinite);
 
     private static MagicControlSecurityAcceptanceReadResult ReadLegacy(string payload)
     {
@@ -275,7 +282,9 @@ public sealed class FileMagicControlSecurityLatchStore :
                 MagicControlAcceptedSecurityPosture.Secured,
                 string.Empty,
                 acceptedUtc,
-                acceptedUtc),
+                acceptedUtc,
+                null,
+                false),
             null);
     }
 
@@ -301,12 +310,20 @@ public sealed class MagicControlRuntimeSecurityState
     private readonly IMagicControlSecurityLatchStore _latchStore;
     private readonly IMagicControlSecurityAcceptanceStore? _acceptanceStore;
     private readonly SemaphoreSlim _transitionGate = new(1, 1);
+    private readonly TimeProvider _timeProvider;
     private int _requiresAuthorization;
+    private int _requiresNewOpenRevision;
 
-    public MagicControlRuntimeSecurityState(IMagicControlSecurityLatchStore latchStore)
+    public MagicControlRuntimeSecurityState(
+        IMagicControlSecurityLatchStore latchStore,
+        TimeProvider? timeProvider = null)
     {
         _latchStore = latchStore ?? throw new ArgumentNullException(nameof(latchStore));
         _acceptanceStore = latchStore as IMagicControlSecurityAcceptanceStore;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _requiresNewOpenRevision = _acceptanceStore?.Read().State?.OpenRequiresFreshAuthorityAfterRestart == true
+            ? 1
+            : 0;
         _requiresAuthorization = ReadRequiresAuthorization() ? 1 : 0;
     }
 
@@ -315,7 +332,29 @@ public sealed class MagicControlRuntimeSecurityState
     {
     }
 
-    public bool RequiresAuthorization => Volatile.Read(ref _requiresAuthorization) == 1;
+    public bool RequiresAuthorization
+    {
+        get
+        {
+            if (Volatile.Read(ref _requiresAuthorization) == 1)
+            {
+                return true;
+            }
+
+            var state = _acceptanceStore?.Read().State;
+            var now = _timeProvider.GetUtcNow();
+            if (state?.Posture == MagicControlAcceptedSecurityPosture.Open
+                && (now < state.HighestObservedLocalTimeUtc
+                    || state.OfflineValidUntilUtc is { } validUntil && now > validUntil))
+            {
+                Volatile.Write(ref _requiresNewOpenRevision, 1);
+                Volatile.Write(ref _requiresAuthorization, 1);
+                return true;
+            }
+
+            return false;
+        }
+    }
 
     /// <summary>
     /// Applies a manifest only after the normal signature, authority pin, group, and membership
@@ -328,7 +367,7 @@ public sealed class MagicControlRuntimeSecurityState
             manifest,
             static _ => ValueTask.CompletedTask,
             offline: false,
-            DateTimeOffset.UtcNow,
+            _timeProvider.GetUtcNow(),
             cancellationToken);
 
     public async ValueTask ApplyValidatedManifestAsync(
@@ -370,6 +409,7 @@ public sealed class MagicControlRuntimeSecurityState
                 }
 
                 await persistManifest(cancellationToken);
+                Volatile.Write(ref _requiresNewOpenRevision, 0);
                 return;
             }
 
@@ -385,6 +425,7 @@ public sealed class MagicControlRuntimeSecurityState
                 await _latchStore.ClearAsync(cancellationToken);
             }
 
+            Volatile.Write(ref _requiresNewOpenRevision, 0);
             Volatile.Write(ref _requiresAuthorization, 0);
         }
         finally
@@ -396,13 +437,19 @@ public sealed class MagicControlRuntimeSecurityState
     private bool ReadRequiresAuthorization()
     {
         var result = _acceptanceStore?.Read();
+        var state = result?.State;
         return result is null
             ? _latchStore.IsLatched
             : result.Status == MagicControlSecurityAcceptanceReadStatus.Corrupt
-              || result.State?.Posture == MagicControlAcceptedSecurityPosture.Secured;
+              || state?.Posture == MagicControlAcceptedSecurityPosture.Secured
+              || state?.Posture == MagicControlAcceptedSecurityPosture.Open
+              && (state.OpenRequiresFreshAuthorityAfterRestart
+                  || _timeProvider.GetUtcNow() < state.HighestObservedLocalTimeUtc
+                  || state.OfflineValidUntilUtc is { } validUntil
+                  && _timeProvider.GetUtcNow() > validUntil);
     }
 
-    private static void ValidateTransition(
+    private void ValidateTransition(
         MagicControlSecurityAcceptanceReadResult? current,
         SignedMagicControlGroupManifest candidate,
         bool offline,
@@ -412,6 +459,20 @@ public sealed class MagicControlRuntimeSecurityState
         {
             throw new InvalidDataException(
                 "The persisted security acceptance frontier is corrupt; remain secured until explicit recovery.");
+        }
+
+        var candidatePosture = candidate.Manifest.SecurityMode == MagicControlGroupSecurityMode.Secured
+            ? MagicControlAcceptedSecurityPosture.Secured
+            : MagicControlAcceptedSecurityPosture.Open;
+        var openValidUntil = candidate.Manifest.OfflineTrust.MaximumOfflineSeconds is { } seconds
+            ? candidate.Manifest.IssuedUtc.AddSeconds(seconds)
+            : (DateTimeOffset?)null;
+        if (candidatePosture == MagicControlAcceptedSecurityPosture.Open
+            && openValidUntil is { } finiteOpenUntil
+            && (offline || observedUtc > finiteOpenUntil))
+        {
+            throw new InvalidDataException(
+                "A finite Open policy requires fresh authority acceptance during this boot and must not be expired.");
         }
 
         var state = current?.State;
@@ -439,6 +500,14 @@ public sealed class MagicControlRuntimeSecurityState
                 "The candidate authority time is older than the persisted security frontier.");
         }
 
+        if (candidatePosture == MagicControlAcceptedSecurityPosture.Open
+            && Volatile.Read(ref _requiresNewOpenRevision) == 1
+            && candidate.Manifest.Revision <= state.HighestRevision)
+        {
+            throw new InvalidDataException(
+                "Restart or expiry requires a newer signed Open revision; cached repetition cannot refresh authority.");
+        }
+
         var candidateDigest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
             MagicControlManifestCryptography.Serialize(candidate.Manifest)));
         if (candidate.Manifest.Revision < state.HighestRevision)
@@ -462,9 +531,6 @@ public sealed class MagicControlRuntimeSecurityState
                     "A different manifest reused the accepted security revision.");
             }
 
-            var candidatePosture = candidate.Manifest.SecurityMode == MagicControlGroupSecurityMode.Secured
-                ? MagicControlAcceptedSecurityPosture.Secured
-                : MagicControlAcceptedSecurityPosture.Open;
             if (candidatePosture != state.Posture
                 || candidate.Manifest.SecurityEpoch != state.SecurityEpoch)
             {
@@ -475,10 +541,7 @@ public sealed class MagicControlRuntimeSecurityState
             return;
         }
 
-        var nextPosture = candidate.Manifest.SecurityMode == MagicControlGroupSecurityMode.Secured
-            ? MagicControlAcceptedSecurityPosture.Secured
-            : MagicControlAcceptedSecurityPosture.Open;
-        if (nextPosture != state.Posture && candidate.Manifest.SecurityEpoch == state.SecurityEpoch)
+        if (candidatePosture != state.Posture && candidate.Manifest.SecurityEpoch == state.SecurityEpoch)
         {
             throw new InvalidDataException(
                 "A security-posture transition requires a newly signed security epoch.");
