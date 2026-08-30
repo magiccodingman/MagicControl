@@ -153,8 +153,9 @@ public sealed class RequireMagicControlCapabilityAttribute : AuthorizeAttribute
 
 /// <summary>
 /// Represents an endpoint that is open until a signed secured-group policy is accepted. Once
-/// secured, it remains secured through outages, restarts, missing caches, and expired leases until
-/// a validated authority manifest explicitly declares the group Open.
+/// secured, it remains secured through outages, restarts, missing caches, expired leases, stale
+/// replay, and rollback-uncertain time until a newer validated authority Open manifest advances
+/// the persisted acceptance frontier under a new security epoch.
 /// </summary>
 public sealed record MagicControlAccessRequirement(string? Capability) : IAuthorizationRequirement;
 
@@ -172,9 +173,9 @@ public sealed class MagicControlAccessHandler(
             .Where(state => state.Manifest.SecurityMode == MagicControlGroupSecurityMode.Secured)
             .ToArray();
 
-        // Before any authority has secured the application, MagicControl is additive. A signed
-        // Open manifest also leaves these endpoints open. The persistent latch prevents absence
-        // or corruption of the manifest cache from being interpreted as permission to reopen.
+        // Before any authority has secured the application, MagicControl is additive. An
+        // accepted Open frontier also leaves these endpoints open. Missing or rejected policy
+        // never changes an accepted Secured frontier back to Open.
         if (!securityState.RequiresAuthorization && securedStates.Length == 0)
         {
             context.Succeed(requirement);

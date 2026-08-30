@@ -98,7 +98,9 @@ Identity-verified means the advertisement was signed by the advertised persisten
 
 When a valid secured manifest exists, direct advertisements are returned only if the manifest contains the exact node ID, credential ID, public key, application name, and approved or retiring credential. Those routes are marked `AuthorityApproved`. Unapproved direct peers are filtered out.
 
-After the application has accepted any signed Secured policy, a persistent `secured-policy.lock` marker prevents fallback to identity-only routes when the manifest is missing, corrupt, expired, or temporarily unavailable. The marker contains no secret; file presence is deliberately the security signal so truncated contents remain fail-closed.
+After the application accepts authority policy, `secured-policy.lock` becomes a persistent acceptance-state record. It contains no secret, but it records the accepted group and authority, security epoch, highest revision, current posture, manifest digest, offline-validity bound, highest authority issue time, and highest observed local wall time. A corrupt record is interpreted as Secured and cannot be repaired by guessing from a candidate manifest. Legacy V1 secured markers are migrated conservatively and require a newer authority revision before relaxation.
+
+The frontier rejects older revisions, different content reusing one accepted revision, unexpected authorities, authority-time rollback, and posture changes that do not also rotate the signed security epoch. A Secured-to-Open transition is therefore an explicit newer authority operation, matching the control pane's warning acknowledgment and epoch rotation, rather than acceptance of any historically valid Open signature.
 
 Direct discovery can be disabled or tightened:
 
@@ -118,7 +120,7 @@ For a secured group, first startup works without a manually pasted authority key
 3. MagicControl Web displays the node fingerprint, pairing code, configured group, application schema, and requested capabilities.
 4. An enrollment administrator approves that exact credential and nonce.
 5. The running application automatically receives the initial signed group manifest, installs the Web authority pin, receives its node-specific settings snapshot, and begins normal refresh.
-6. Before publishing the manifest to request-time consumers, the client closes the in-memory access gate and persists the secured-policy latch.
+6. Before publishing the manifest to request-time consumers, the client closes the in-memory access gate and atomically advances the secured acceptance frontier.
 7. The next request and service-resolution call use secured behavior; no process restart is required.
 
 Discovery identifies candidates; it does not establish trust. Administrator approval of the proof-bound request establishes the first authority relationship.
@@ -132,7 +134,9 @@ Once secured, absence is never interpreted as permission to reopen. The applicat
 - an empty direct-peer cache;
 - discovery of new unmanaged applications.
 
-Only a successfully validated authority manifest explicitly declaring the group `Open` clears the persistent latch. Opening is ordered fail-safe: the client first durably saves the validated signed Open manifest, then removes the persistent marker, and only then relaxes the in-memory request gate. A crash can therefore leave the application more restrictive, never accidentally open. A different authority is not silently trusted; moving to another control plane requires an explicit trust-reset and re-enrollment decision rather than connectivity loss being treated as a rebind.
+Only a successfully validated, newer authority manifest explicitly declaring the group `Open` under a newly signed security epoch can advance a Secured frontier to Open. Opening is ordered fail-safe: the client first saves the validated signed Open manifest, then atomically writes the Open acceptance frontier, and only then relaxes the in-memory request gate. Securing reverses the order: close memory, persist the Secured frontier, then save the manifest. A crash can therefore leave the application more restrictive, never accidentally open. A different authority is not silently trusted; moving to another control plane requires an explicit trust-reset and re-enrollment decision rather than connectivity loss being treated as a rebind.
+
+Offline validation compares wall time with the highest persisted local observation. If the clock moves backward across restart, cached authority state is rejected and the secured request gate remains closed until newer authority-signed state arrives. A finite Open lease is current-boot-only: it closes when its authority-issued bound expires, and restart requires a higher signed revision even when wall time appears to remain inside the lease. The lease is anchored to the authority's issue time, so replaying the same manifest through a currently connected Mesh relay cannot extend or restore Open authority. Infinite Open remains durable because the signed policy explicitly has no offline bound. This deliberately chooses availability loss over extending authorization under an unprovable clock. Process-monotonic time is not presented as a reboot solution. The record uses write-through temporary-file replacement for logical transition ordering; it does not claim filesystem-directory `fsync`, hardware-backed time, tamper resistance against the local account, or power-loss durability on every platform.
 
 MagicSettings credential rotation preserves the logical node and approval through its continuity proof. A destructive identity reset creates a new node and requires approval again.
 
@@ -224,7 +228,7 @@ Route preference is loopback, LAN, private routed address, then public address. 
 
 - Web owns approval, settings publication, revocation, and signatures.
 - Mesh caches signed manifests and approved offline-safe node snapshots.
-- Clients keep encrypted last-known-good authorization, permitted settings, a separate short-lived direct peer cache, and a non-secret sticky secured-policy marker.
+- Clients keep encrypted last-known-good authorization, permitted settings, a separate short-lived direct peer cache, and a non-secret monotonic acceptance-state record.
 - Existing approved applications continue communicating directly when Web is unavailable while their authority-signed offline policy permits it.
 - Existing approved applications can recover cached state through Mesh when Web is unavailable.
 - Applications that have never been secured can still discover identity-verified peers directly.
